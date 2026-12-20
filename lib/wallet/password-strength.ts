@@ -191,23 +191,22 @@ export function estimatePasswordStrength(
     cap = Math.min(cap ?? 5, 1);
     suggestions.push("Avoid repeated characters or patterns");
   } else if (hasRepeatRun || hasPatternRepeat) {
+    // A long password cannot compensate for an obvious repeated run/pattern.
+    cap = Math.min(cap ?? 5, 2);
     points -= 2;
     suggestions.push("Avoid repeated characters or patterns");
   }
 
   if (hasSequentialRun(sample)) {
     points -= 2;
-    if (varietyCount <= 2) {
-      cap = Math.min(cap ?? 5, 2);
-    }
+    cap = Math.min(cap ?? 5, 2);
     suggestions.push("Avoid sequential letters or numbers");
   }
 
   if (hasKeyboardWalk(lowerSample)) {
     points -= 2;
-    if (varietyCount <= 2) {
-      cap = Math.min(cap ?? 5, 2);
-    }
+    // Keyboard walks remain predictable even when decorated with symbols.
+    cap = Math.min(cap ?? 5, 2);
     suggestions.push("Avoid keyboard patterns like qwerty or asdf");
   }
 
