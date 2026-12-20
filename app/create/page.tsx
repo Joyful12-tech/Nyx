@@ -44,6 +44,13 @@ export default function CreateWalletPage() {
     setImportValue("");
     setSecretKey(null);
     setConfirmedBackup(false);
+    // The backup step requires the secret key to render. Return to a valid
+    // setup screen instead of leaving the user on an empty conditional step.
+    setPublicKey(null);
+    setStage("choice");
+    setMode("create");
+    setError(null);
+    setImportError(null);
   }, []);
   useSensitiveField(clearSensitive);
 

@@ -22,9 +22,18 @@ export function useSensitiveField(clear: () => void): void {
 
   const { walletStatus } = useWallet();
   const prevStatusRef = useRef(walletStatus);
+  const walletStatusInitializedRef = useRef(walletStatus !== "checking");
 
-  // Clear when the wallet locks or is logged out.
+  // "checking" is the provider's initial hydration state. Its first resolved
+  // value is not a lock transition: clearing here would erase password-manager
+  // autofill before the user can unlock. Only clear after a real status change.
   useEffect(() => {
+    if (walletStatus === "checking") return;
+    if (!walletStatusInitializedRef.current) {
+      walletStatusInitializedRef.current = true;
+      prevStatusRef.current = walletStatus;
+      return;
+    }
     const prev = prevStatusRef.current;
     prevStatusRef.current = walletStatus;
     if ((walletStatus === "locked" || walletStatus === "none") && prev !== walletStatus) {

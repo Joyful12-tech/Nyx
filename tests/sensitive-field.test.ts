@@ -1,66 +1,105 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+let walletStatus: "checking" | "none" | "locked" | "unlocked" = "checking";
+let hookIndex = 0;
+const slots: Array<{ current?: unknown; deps?: unknown[]; cleanup?: () => void }> = [];
+const listeners = new Map<string, Set<() => void>>();
+
+vi.mock("../components/WalletProvider", () => ({
+  useWallet: () => ({ walletStatus }),
+}));
+
+vi.mock("react", () => ({
+  useRef: (initial: unknown) => {
+    const index = hookIndex++;
+    slots[index] ??= { current: initial };
+    return slots[index];
+  },
+  useEffect: (effect: () => void | (() => void), deps?: unknown[]) => {
+    const index = hookIndex++;
+    const slot = (slots[index] ??= {});
+    const changed =
+      !deps ||
+      !slot.deps ||
+      deps.length !== slot.deps.length ||
+      deps.some((value, i) => !Object.is(value, slot.deps?.[i]));
+    if (changed) {
+      slot.cleanup?.();
+      slot.deps = deps;
+      const cleanup = effect();
+      slot.cleanup = typeof cleanup === "function" ? cleanup : undefined;
+    }
+  },
+}));
+
+import { useSensitiveField } from "../components/useSensitiveField";
+
+function renderHook(clear: () => void) {
+  hookIndex = 0;
+  useSensitiveField(clear);
+}
+
+afterEach(() => {
+  for (const slot of slots) slot.cleanup?.();
+  slots.length = 0;
+  listeners.clear();
+  walletStatus = "checking";
+});
 
 describe("useSensitiveField", () => {
-  it("exports useSensitiveField and wires visibilitychange, pagehide, and walletStatus lock", () => {
-    const src = readFileSync(
-      resolve(process.cwd(), "components/useSensitiveField.ts"),
-      "utf8"
-    );
-    expect(src).toContain("export function useSensitiveField");
-    expect(src).toContain('"visibilitychange"');
-    expect(src).toContain('document.visibilityState === "hidden"');
-    expect(src).toContain('"pagehide"');
-    expect(src).toContain('walletStatus === "locked" || walletStatus === "none"');
-    expect(src).toContain("removeEventListener");
-  });
-
-  it("is wired into create and unlock pages to clear password/secret state", () => {
-    const createSrc = readFileSync(resolve(process.cwd(), "app/create/page.tsx"), "utf8");
-    expect(createSrc).toContain("useSensitiveField");
-    expect(createSrc).toContain('setPassword("")');
-    expect(createSrc).toContain('setConfirmPassword("")');
-    expect(createSrc).toContain("setSecretKey(null)");
-
-    const unlockSrc = readFileSync(resolve(process.cwd(), "app/unlock/page.tsx"), "utf8");
-    expect(unlockSrc).toContain("useSensitiveField");
-    expect(unlockSrc).toContain('setPassword("")');
-  });
-
-  it("clears when visibilitychange or pagehide listeners fire", () => {
-    const listeners: Record<string, Array<() => void>> = {};
+  it("registers real visibilitychange and pagehide handlers and cleans them up", () => {
+    const add = vi.fn((event: string, handler: () => void) => {
+      const set = listeners.get(event) ?? new Set();
+      set.add(handler);
+      listeners.set(event, set);
+    });
+    const remove = vi.fn((event: string, handler: () => void) => {
+      listeners.get(event)?.delete(handler);
+    });
     const clear = vi.fn();
-    const doc = {
+    vi.stubGlobal("document", {
       visibilityState: "visible",
-      addEventListener: (ev: string, fn: () => void) => {
-        (listeners[ev] ??= []).push(fn);
-      },
-      removeEventListener: (ev: string, fn: () => void) => {
-        listeners[ev] = (listeners[ev] ?? []).filter((f) => f !== fn);
-      },
-    };
-    const onVisibility = () => {
-      if (doc.visibilityState === "hidden") clear();
-    };
-    doc.addEventListener("visibilitychange", onVisibility);
-    doc.addEventListener("pagehide", clear);
+      addEventListener: add,
+      removeEventListener: remove,
+    });
+    vi.stubGlobal("window", { addEventListener: add, removeEventListener: remove });
 
-    doc.visibilityState = "visible";
-    listeners["visibilitychange"].forEach((fn) => fn());
+    renderHook(clear);
+    expect(add).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
+    expect(add).toHaveBeenCalledWith("pagehide", expect.any(Function));
+
+    const visibilityHandler = [...(listeners.get("visibilitychange") ?? [])][0];
+    (document as Document & { visibilityState: DocumentVisibilityState }).visibilityState = "visible";
+    visibilityHandler();
     expect(clear).not.toHaveBeenCalled();
 
-    doc.visibilityState = "hidden";
-    listeners["visibilitychange"].forEach((fn) => fn());
+    (document as Document & { visibilityState: DocumentVisibilityState }).visibilityState = "hidden";
+    visibilityHandler();
     expect(clear).toHaveBeenCalledTimes(1);
-
-    listeners["pagehide"].forEach((fn) => fn());
+    [...(listeners.get("pagehide") ?? [])][0]();
     expect(clear).toHaveBeenCalledTimes(2);
 
-    doc.removeEventListener("visibilitychange", onVisibility);
-    doc.removeEventListener("pagehide", clear);
-    expect(listeners["visibilitychange"]).toHaveLength(0);
-    expect(listeners["pagehide"]).toHaveLength(0);
+    for (const slot of slots) slot.cleanup?.();
+    expect(listeners.get("visibilitychange")?.size).toBe(0);
+    expect(listeners.get("pagehide")?.size).toBe(0);
+    vi.unstubAllGlobals();
+  });
+
+  it("ignores initial checking-to-locked hydration but clears on a later lock transition", () => {
+    const clear = vi.fn();
+    vi.stubGlobal("document", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    vi.stubGlobal("window", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+
+    renderHook(clear);
+    walletStatus = "locked";
+    renderHook(clear);
+    expect(clear).not.toHaveBeenCalled();
+
+    walletStatus = "unlocked";
+    renderHook(clear);
+    walletStatus = "locked";
+    renderHook(clear);
+    expect(clear).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
   });
 });
