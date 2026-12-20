@@ -37,6 +37,24 @@ version is [SECURITY.md](../SECURITY.md).
   required variable (`NEXT_PUBLIC_STELLAR_NETWORK`) is public and inlined
   at build time.
 
+## External links
+
+All links that leave Nyx must use the shared ExternalLink component.
+It accepts only absolute HTTPS URLs whose origin exactly matches the
+configured Stellar explorer or (on testnet) Friendbot origin. URLs containing
+embedded usernames or passwords are rejected even if their apparent origin
+would otherwise be allowlisted. Invalid, insecure, and non-allowlisted URLs
+render as non-clickable text.
+
+Allowed links open in a new tab with both noopener and noreferrer, and
+include a screen-reader-only notice that a new tab will open. Do not create
+explorer or Friendbot URLs by concatenating strings in UI components:
+use explorerTxUrl, explorerAccountUrl, or friendbotAccountUrl from
+lib/stellar/config.ts. The Friendbot helper uses URL query parameters so
+the account address is encoded correctly. The repository audit test scans
+all source files under app/ and components/ for raw external anchors;
+new external destinations must be routed through ExternalLink.
+
 ## Trust model
 
 | Component                  | Trust assumption                                                                                                                                           |

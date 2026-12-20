@@ -28,6 +28,9 @@ export function isAllowedExternalHref(href: string): boolean {
   try {
     const parsed = new URL(href);
     if (parsed.protocol !== "https:") return false;
+    // Credentials in a URL are deceptive even when the parsed origin is
+    // allowlisted (for example https://trusted.example@evil.example).
+    if (parsed.username !== "" || parsed.password !== "") return false;
     return getAllowedOrigins().has(parsed.origin);
   } catch {
     return false;

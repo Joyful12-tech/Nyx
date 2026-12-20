@@ -5,7 +5,7 @@ import { Badge } from "./ui/Badge";
 import { ExternalLink } from "./ui/ExternalLink";
 import { useWallet } from "./WalletProvider";
 import { compareAmounts, subtractAmounts } from "../lib/stellar/validation";
-import { stellarConfig } from "../lib/stellar/config";
+import { friendbotAccountUrl, stellarConfig } from "../lib/stellar/config";
 
 /**
  * Balances dashboard card: XLM and issued assets, with the reserved XLM
@@ -22,10 +22,10 @@ export function BalanceList() {
           This account doesn&apos;t exist on the {stellarConfig.name} network yet. Stellar
           accounts must hold a small starting balance before they can receive anything.
         </p>
-        {stellarConfig.friendbotUrl && (
+        {friendbotAccountUrl(publicKey) && (
           <ExternalLink
             className="mt-3 inline-block text-sm font-medium text-blush-500 hover:text-blush-600"
-            href={`${stellarConfig.friendbotUrl}?addr=${publicKey}`}
+            href={friendbotAccountUrl(publicKey)!}
           >
             Fund this account with Friendbot →
           </ExternalLink>

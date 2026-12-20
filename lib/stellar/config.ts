@@ -53,3 +53,11 @@ export function explorerTxUrl(hash: string): string {
 export function explorerAccountUrl(address: string): string {
   return `${stellarConfig.explorerBaseUrl}/account/${address}`;
 }
+
+/** Build the configured Friendbot funding URL without ad-hoc query strings. */
+export function friendbotAccountUrl(address: string): string | null {
+  if (!stellarConfig.friendbotUrl) return null;
+  const url = new URL(stellarConfig.friendbotUrl);
+  url.searchParams.set("addr", address);
+  return url.toString();
+}
