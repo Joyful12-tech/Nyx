@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_AUTO_HIDE_MS, PasswordInput, readCapsLockState } from "../components/ui/PasswordInput";
-import { act, click, createHarness } from "./components/helpers";
+import { click, createHarness } from "./components/helpers";
 
 afterEach(() => vi.useRealTimers());
 
