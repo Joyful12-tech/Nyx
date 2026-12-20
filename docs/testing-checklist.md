@@ -36,6 +36,11 @@ you choose, and signs locally.
       stored account's short address.
 - [ ] Wrong password → generic "Could not unlock this wallet with that
       password." message; no detail about why.
+- [ ] Password fields on `/create` and `/unlock`: **Show/Hide** toggle
+      reveals and masks input without submitting; keyboard focus moving between
+      the password field and toggle keeps it revealed, but leaving the whole
+      component hides it. The field auto-hides after the timeout, disables
+      mobile autocapitalization/autocorrect/spellcheck, and announces Caps Lock.
 - [ ] Correct password → back on the dashboard, balances reload.
 - [ ] Reload the page (F5) → routed to /unlock again (the key is
       memory-only).
