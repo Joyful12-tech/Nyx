@@ -1,7 +1,8 @@
 # Security
 
 This is the developer-facing security document. The user/reporting-facing
-version is [SECURITY.md](../SECURITY.md).
+version is [SECURITY.md](../SECURITY.md). For plain-language user answers, see the
+[security FAQ](security-faq.md).
 
 > Status: Nyx holds user keys (encrypted) and has **not** had a professional
 > security review. It is testnet-only until one has happened.
@@ -12,7 +13,9 @@ version is [SECURITY.md](../SECURITY.md).
   (`Keypair.random()`) or imported from a secret key the user pastes, and is
   encrypted before it ever touches storage. All key material is confined to
   `lib/wallet/` — `keystore.ts` (crypto), `storage.ts` (encrypted blob only),
-  `session.ts` (in-memory unlocked key), and `wallet.ts` (lifecycle). No
+  `session.ts` (in-memory unlocked key), `wallet.ts` (lifecycle), and
+  `security-log.ts` (non-sensitive local activity record; never key
+  material — see **Security event log** below). No
   other module accepts, stores, or transmits a secret key.
 - **Encryption:** AES-256-GCM with a key derived from the user's password via
   PBKDF2-SHA256 at 600,000 iterations, a random 16-byte salt and random
@@ -57,13 +60,14 @@ new external destinations must be routed through ExternalLink.
 
 ## Trust model
 
-| Component                  | Trust assumption                                                                                                                                           |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The user's device          | Trusted for OS/browser integrity. A compromised device (keylogger, malicious extension, XSS) can capture the password or an unlocked session               |
-| The user's password        | The sole secret protecting the stored key; there is no recovery path other than the secret key backup                                                      |
-| Horizon (SDF public nodes) | Trusted for reads; transaction outcomes are verifiable via explorer links                                                                                  |
-| Network passphrase         | Bound at build time in `config.ts`; `signTransactionXdr` parses the XDR under that passphrase, so a transaction built for another network cannot be signed |
-| Assets the user trusts     | The user chooses; UI surfaces the issuer address for every non-native asset so a fake asset with a copied code is visible                                  |
+| Component                  | Trust assumption                                                                                                                                                     |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The user's device          | Trusted for OS/browser integrity. A compromised device (keylogger, malicious extension, XSS) can capture the password or an unlocked session                         |
+| The user's password        | The sole secret protecting the stored key; there is no recovery path other than the secret key backup (see [recovery.md](recovery.md) for the state-by-state matrix) |
+| Horizon (SDF public nodes) | Trusted for reads; transaction outcomes are verifiable via explorer links                                                                                            |
+| Network passphrase         | Bound at build time in `config.ts`; `signTransactionXdr` parses the XDR under that passphrase, so a transaction built for another network cannot be signed           |
+| Assets the user trusts     | The user chooses; UI surfaces the issuer address for every non-native asset so a fake asset with a copied code is visible                                            |
+| Federation domains         | Whoever controls a domain's stellar.toml/federation server controls where its names resolve; Nyx binds answers to the typed domain and demands confirmation          |
 
 ## Threat review
 
@@ -100,9 +104,13 @@ UI and again inside `buildSendTransaction`.
 **7. XSS.** Next.js escapes rendered content; no `dangerouslySetInnerHTML`
 anywhere. A strict Content-Security-Policy ships in production
 (`next.config.mjs`): `default-src 'self'`, no remote or eval scripts, no
-frames, no foreign form targets, and `connect-src` limited to same-origin
-plus the Horizon/Friendbot hosts. XSS remains the main theoretical path to
-session abuse and is the highest-priority item for external review.
+frames, no foreign form targets, and `connect-src` limited to same-origin,
+the Horizon/Friendbot hosts, and HTTPS generally — the last because
+SEP-0002 federation must reach arbitrary user-entered domains (see **10**);
+`script-src` stays locked to `'self'`, so the widened connect-src only
+matters after an XSS that CSP already failed to stop. XSS remains the main
+theoretical path to session abuse and is the highest-priority item for
+external review.
 `script-src` still allows `'unsafe-inline'`: removing it needs a per-request
 nonce, and a nonce is only safe once routes are dynamically rendered — a
 build-time nonce baked into prerendered HTML will not match the per-request
@@ -123,6 +131,48 @@ it, so a rejected submission goes back to the review screen instead.
 `npm audit --audit-level=high` in CI, Dependabot weekly PRs. Review tiers,
 the lockfile-diff reading guide, and the compromised-package runbook live
 in [supply-chain.md](supply-chain.md).
+
+**10. Federation spoofing (SEP-0002).** A `name*domain` destination trusts
+whoever controls that domain: a compromised or lookalike domain resolves
+to an attacker's account, and no cryptography in the protocol prevents it.
+Mitigations in `lib/stellar/federation.ts` and the send form:
+
+- **Domain policy:** plain DNS hostnames only. Non-ASCII (homograph)
+  domains are rejected outright rather than warned about — the punycode
+  (`xn--…`) form of a genuine international domain still works, and the
+  confirmation panel shows the exact domain. Embedded credentials, ports,
+  IP literals, and underscores are rejected.
+- **Domain binding:** `stellar.toml` is fetched over HTTPS from the exact
+  domain typed. Redirects are followed manually and every hop is
+  re-validated — an intermediate hop to plain HTTP or a different host is
+  rejected even if it redirects back, and a redirect the browser hides
+  behind an opaque response is rejected as unverifiable (so a same-host
+  redirecting endpoint fails closed in the browser). A non-HTTPS
+  federation endpoint, or one pointing at localhost/an IP literal, is
+  likewise rejected. When the server echoes `stellar_address`, it must
+  match the queried name and domain. Each request has one deadline
+  covering all hops and reading the body, so a slow-drip response times
+  out as a typed error instead of hanging the lookup.
+- **Strict answer validation:** account id StrKey checksum, memo
+  type/value. Muxed (M…) accounts are rejected, never truncated to the
+  base account. ID/hash memos are rejected because the send builder only
+  attaches text memos — sending without a required memo can lose funds at
+  exchanges/anchors, so a required text memo is applied and locked in the
+  UI while the federated destination stands.
+- **No general TOML parser on remote input:** only the single top-level
+  `FEDERATION_SERVER` key is extracted with a strict line parser
+  (duplicates/malformed values rejected), so the SDK's transitive `toml`
+  advisory stays off the used path. Response bodies are size-capped and
+  every request times out.
+- **Confirmation + freshness:** the UI shows the full resolved account id,
+  domain, and required memo, and requires explicit confirmation.
+  Resolutions cache for 60 seconds with explicit expiry; entering review
+  re-resolves, and a changed account/memo blocks submission until the user
+  re-confirms. Failures map to specific messages and never fall back to
+  treating the input as a raw address.
+- **CSP tradeoff:** federation needs `connect-src https:` (arbitrary
+  domains by design). `script-src` remains `'self'`-only; the widened
+  connect-src is an exfiltration channel only in a post-XSS world.
 
 ## If the user's device is compromised
 
@@ -152,6 +202,87 @@ exists in logs by design: `lib/wallet/` never logs secrets, and screens
 scrub the plaintext key and password from component state as soon as
 encryption completes.
 
+## Security event log (issue #25)
+
+`lib/wallet/security-log.ts` keeps a local, non-sensitive record of
+security-relevant activity so the owner can spot use they do not
+recognise on this device. It is shown on the status page
+(`components/SecurityActivity.tsx`) in plain language.
+
+**Taxonomy and strict allowlist.** An entry is exactly
+`{ type, at, detail? }` — a type from the table below, a device-clock
+timestamp taken inside the module, and, for `wallet_locked` only, an
+enum detail (`manual` or `automatic_or_tab_close`; the inactivity
+auto-lock, tab close, and provider teardown are indistinguishable from
+the session transition, so the log does not pretend to tell them
+apart). Callers cannot add fields: anything else passed in — passwords,
+secret keys, full addresses, amounts, Horizon responses, free-text
+notes, caller-supplied timestamps — is dropped before persistence, and
+unknown event types are dropped entirely. Adding a type or detail is a
+privacy decision with the same review bar as a new stored field.
+
+| Type                               | Recorded when                                                                                                                        |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `unlock_succeeded`                 | `WalletProvider` observes a locked → unlocked transition                                                                             |
+| `unlock_failed`                    | Unlock screen rejects the password (display-only count; never read back, no lockout/delay/oracle)                                    |
+| `wallet_locked`                    | Unlocked → locked transition, with the detail above                                                                                  |
+| `wallet_created_or_imported`       | No wallet → unlocked transition (create/import opens the session)                                                                    |
+| `backup_confirmed`                 | Create screen's "I've saved my secret key" confirmation (the tick, not proof the backup is correct)                                  |
+| `account_summary_download_started` | Status-page export download is triggered ("started": the browser may still cancel the save, and Nyx cannot observe the file landing) |
+| `account_summary_download_failed`  | Building the account summary throws                                                                                                  |
+
+`unlock_failed` is recorded from the unlock screen's error path
+(`app/unlock/page.tsx`): a failed unlock produces no session
+transition, so it is not observable from `WalletProvider`'s
+subscription and must not be fabricated there. The count is
+display-only — nothing reads it back, so it creates no lockout,
+delay, or oracle, and the generic unlock error is unchanged.
+`backup_confirmed` records the create screen's confirmation tick,
+not proof the backup is correct — Nyx has no re-entry verification
+surface.
+
+**Storage and rotation.** Entries live under `nyx.security-log.v1` in
+localStorage, separate from the keystore blob, as a versioned envelope.
+At most 200 entries and 8 KiB serialized are kept; oldest entries
+rotate out first. Corrupted, oversized, or unknown-version data reads
+as empty-plus-flagged (the viewer says some activity could not be
+read), entries that fail validation are dropped, and extra fields
+planted in storage are stripped before display. Recording over a
+corrupted log starts fresh.
+
+**Not tamper-evident — honestly.** The log sits in the same
+localStorage an attacker with device access can edit or clear, so it
+carries no hash chain or signature: the same attacker could recompute
+either, and the only effect would be false assurance. Entries can be
+forged, removed, or backdated; an empty log proves nothing. Timestamps
+come from the device clock, so clock skew or a changed clock makes
+times approximate and possibly out of order. The viewer copy says all
+of this rather than presenting the log as evidence.
+
+**Shared-device privacy.** Even without addresses or amounts,
+timestamps reveal usage patterns. Mitigations: the viewer is
+**unlocked-only** (a locked viewer would hand that pattern to anyone
+holding the device; while locked it renders only an explanation — no
+entries, counts, or clear button), **log out clears the log** so the
+next person to set up a wallet on the same browser profile does not
+inherit the previous owner's pattern (the log is per browser profile,
+not bound to a wallet, because binding it would require storing an
+address), and the owner can clear it manually. Clearing removes only
+this browser's copy — not screenshots, copies, or browser backups —
+does not affect the wallet, and new activity is recorded afterwards;
+the clear confirmation states exactly that. Residual risk remains:
+anyone who can read the browser profile's storage directly (DevTools,
+profile files) can read the log while the wallet is locked. That is
+inherent to localStorage and is why entries hold nothing sensitive.
+
+**Failure counting creates no oracle.** Recording never throws and its
+result is never branched on: quota, private-mode, and corruption
+failures simply mean an event is not recorded, and unlock behaves
+identically whether logging worked or not. There is no lockout, delay,
+or counter fed by the log, and the generic unlock error is unchanged —
+an attacker learns nothing from the log's existence, and the owner
+cannot be locked out by filling or breaking it.
+
 ## Out of scope for this phase
 
 - Server-side components (there are none).
@@ -172,7 +303,7 @@ not accept). Each was reviewed rather than ignored:
 | Advisory (pkg)                                                                       | Severity | Assessment                                                                                                                                               |
 | ------------------------------------------------------------------------------------ | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Image Optimizer / Server Components DoS, RCEs, cache issues (`next` 14.2.35)         | critical | Not applicable — Nyx configures no `remotePatterns` and no rewrites; fixes land only with Next 16                                                        |
-| `toml` prototype pollution / recursion (transitive via `@stellar/stellar-sdk`)       | high     | Not applicable on used paths — Nyx never calls federation/stellar.toml parsing; only Horizon reads and tx submission                                     |
+| `toml` prototype pollution / recursion (transitive via `@stellar/stellar-sdk`)       | high     | Not applicable on used paths — federation extracts one key with a strict line parser, never the SDK's toml/federation parsing (see threat **10**)        |
 | `@vitest/mocker` path traversal / manual-mock injection (vitest 3.2.7)               | moderate | Dev-only and unused — Nyx never uses `vi.mock` redirect/mocker APIs; CI only runs `vitest run`; the fix requires vitest 5 (Node ≥22)                     |
 | `glob` CLI command injection (via `eslint-config-next` → `@next/eslint-plugin-next`) | high     | Not applicable — the advisory is in the glob **CLI** entry point (`-c/--cmd`); no glob CLI is invoked; pinned to eslint 8 / Next 14, clears with Next 15 |
 | PostCSS stringify XSS                                                                | high     | Dev-only build dependency; no untrusted CSS is processed; clears only with Next 16                                                                       |
@@ -187,3 +318,196 @@ The gate should be re-locked after each upgrade chain completes.
 - Address-book / memo protection against look-alike strkeys.
 - A professional review of `lib/wallet/` before any mainnet use.
 - Optional WebAuthn/passkey wrapping of the keystore password.
+
+## Asset search and anchors (2026-12)
+
+### Asset search threat model (issue #51)
+
+Asset identity is **code+issuer**. A code alone identifies nothing — anyone
+can issue a copycat `USDC` from a fresh account in minutes — so search
+(`lib/stellar/asset-search.ts`, `components/AssetSearch.tsx`) is designed
+around the assumption that most same-code results may be hostile:
+
+- **Copycats and case variants.** Every result is keyed and displayed by
+  code+issuer with the full issuer always visible. Codes are case-sensitive
+  (`USDC` ≠ `usdc`) and are never merged or normalised. When more than one
+  issuer uses the same code (or a case/confusable variant of it), results
+  carry a copycat warning. Selecting a result only arms a confirmation step
+  that names the exact full issuer and requires ticking a checkbox repeating
+  it; a single click can never put an issuer into the trustline flow. That
+  checkbox is a speed bump against misclicks, not proof the user checked —
+  a determined social-engineering victim can still confirm the wrong issuer,
+  which is why the full address, not a truncated form, is what is confirmed.
+- **Pinned vs already trusted.** Only an explicit user pin
+  (`pinnedIssuers`, labelled "Pinned by you") suppresses the copycat warning
+  and ranks first. Issuers the account already has trustlines to are passed
+  separately (`trustedIssuers`, labelled "Already trusted"), rank after real
+  pins, and **keep** their copycat warning: an existing trustline may itself
+  have been added in error, and treating it as a pin would launder exactly
+  the lookalike the user most needs to re-check. Nothing is ever labelled
+  official, verified, or endorsed, and the shipped curated list is empty for
+  the same reason — a hardcoded issuer reads as an endorsement and goes
+  stale into a spoofing risk.
+- **Confusable codes.** Non-ASCII lookalike codes in user input are rejected
+  locally, never converted into the ASCII code they imitate. If a data
+  source returns one anyway (impossible on Stellar, so the source is hostile
+  or broken), it is shown escaped (`USD\u{0421}`), flagged, grouped with the
+  code it imitates for copycat warnings, and cannot be selected.
+- **Secret-key paste.** Secret-shaped input (`S…`, including inside a
+  `CODE:ISSUER` paste) is rejected in the browser before any request, is
+  never echoed into messages, logs, or URLs, and secret-shaped or invalid
+  pinned/trusted entries are dropped rather than sent.
+- **Home domain is self-declared and unverified.** A home domain is whatever
+  the issuer account claims; Nyx does not fetch or verify the domain's
+  `stellar.toml`, so the UI labels it "Self-declared home domain
+  (unverified)" and shows unknown as unknown. Domains containing controls,
+  whitespace, zero-width, or bidi-override characters are **rejected**
+  (shown as unknown), never stripped into a clean-looking domain the issuer
+  did not declare — rewriting `exam\u202eple.com` to `example.com` would
+  manufacture trust. Trustline counts are likewise only a ranking hint:
+  they can be inflated with throwaway accounts, which is why pins outrank
+  counts and counts never suppress warnings.
+- **Where queries go.** Search queries go only to the configured network's
+  Horizon `/assets` endpoint. Fetches use `redirect: "error"`, so a
+  redirecting endpoint fails closed into the outage notice instead of
+  silently sending the query to another origin; pagination links are only
+  followed on the same origin and `/assets` path. Records are re-filtered
+  client-side (a `CODE:ISSUER` query resolves to exactly that asset or
+  not-found, whatever the source returned) and malformed records are
+  dropped. A compromised or lying Horizon can still omit assets or invent
+  plausible ones — the defence is that identity is the full issuer the user
+  confirms, not Horizon's say-so. The searched code/issuer is visible to
+  Horizon (and to network observers of the TLS metadata); nothing
+  account-identifying is sent with a search.
+- **Truncation is surfaced, never silent.** Result caps, page caps, and
+  unsafe pagination links set `truncated` with a user-visible notice.
+  Supplemental direct lookups for pinned/already-trusted issuers run only
+  when the issuer is missing **and** the set is truncated (on an exhaustive
+  search, absence is already the answer), are bounded per search, and both
+  hitting the bound (`priorityLookupsSkipped`) and lookup failures
+  (`priorityLookupFailures`) are counted on the outcome and named in the
+  notice — a priority issuer that could not be checked is never silently
+  presented as absent. Horizon outages degrade to curated-list-only results
+  (empty as shipped) with a visible notice, never to a silent empty list.
+
+### Anchors (SEP-24): allowlist and the scoped noopener exception
+
+SEP-24 anchors come only from a reviewed in-repo allowlist
+(`ANCHOR_ALLOWLIST` in `lib/anchors/sep24.ts`). The single entry is
+Stellar's own test anchor (`testanchor.stellar.org`, SRT only), approved by
+the maintainer on PR #180 as a practice anchor — not a commercial partner —
+enabled only on a testnet config (`anchorsForNetwork`) and labelled in the
+UI as testnet-only with no real cash. On mainnet no anchor is enabled and
+the anchors page shows the honest unconfigured state. Anchors are never
+user-supplied, discovered from a domain the user typed, or fetched from a
+remote list — adding one is a code change with the same review bar as a
+dependency, because an allowlisted anchor receives a SEP-10 signature from
+the user's session and hosts the interactive KYC/deposit flow.
+
+For an allowlisted anchor: interactive URLs must match the allowlisted
+transfer-server origin exactly before anything opens, callbacks must match
+both that origin and the exact popup window Nyx opened, return parameters
+only resume an existing pending record (a crafted link cannot create one),
+and SEP-10 challenges are fully validated before the existing session
+signer signs. Anchor-supplied text is shown as plain, capped text only.
+
+**The `noopener` exception.** The interactive popup deliberately keeps its
+opener — `window.open` is called _without_ `noopener`. This is a known,
+accepted exception, not an oversight: SEP-24 completion is delivered via
+`window.opener.postMessage`, which `noopener` would sever, and
+`window.open(..., "noopener")` returns `null`, indistinguishable from a
+blocked popup, which would break blocked-popup detection and the same-tab
+fallback. The residual risk is the classic reverse-tabnabbing surface: a
+compromised or malicious allowlisted anchor page could try to navigate its
+opener (`window.opener.location`) to a phishing page while the user is
+looking at the popup. Mitigations are the exact-origin allowlist check
+before opening (only a maintainer-reviewed origin ever gets an opener
+relationship), the strict origin + source check on the callback (messages
+from any other window/origin are ignored), and the known-transaction-id
+check. The maintainer approved this exception on PR #180 **for the
+allowlisted `testanchor.stellar.org` origin only**; any future anchor needs
+its own sign-off, and an integration that does not need the postMessage
+callback must use `noopener` instead.
+
+
+## Security status
+
+Nyx is experimental and intended for Stellar testnet use. It has not had a
+professional security review. A mainnet-configured build is technically
+possible through the network configuration, but configuration alone is not
+a review, approval, or recommendation to use real funds.
+
+## Recovery and loss
+
+Nyx has no password reset or account-recovery service. Recovery after a
+forgotten password depends on the user's separately saved secret-key backup.
+If both the password and backup are lost, Nyx cannot recover the wallet.
+
+## Network requests
+
+Nyx has no Nyx-operated application backend. Requests go from the browser to
+the configured public network services. Horizon can observe the public
+account, asset, search, and transaction data needed to serve those requests,
+as well as ordinary connection metadata such as the client's IP address.
+Submitted transactions are signed before they reach Horizon; the plaintext
+secret key and wallet password are not sent to Horizon.
+### Issuer metadata via stellar.toml (SEP-0001, issue #45)
+
+Balance and trustline rows are enriched with issuer-declared name,
+description, logo, and organisation from the issuer's `stellar.toml`
+(`lib/stellar/asset-metadata.ts`). The trust model is that **none of it
+is verified**: whoever controls the issuer account's home domain controls
+the text and image, and a copycat issuer can clone a real asset's branding
+under its own domain. Metadata therefore never replaces or endorses
+identity — code+issuer stays primary, and every enriched row is labelled
+"Issuer-declared via \<domain\> — unverified" (plus "cached copy, refresh
+failed (stale)" when served from expired cache after a failed refresh).
+
+- **Binding.** The home domain is read from the issuer account on Horizon
+  on every lookup, never taken from the TOML or the user, so a domain
+  change invalidates the old domain's cached document and forces a
+  refetch, and a removed/invalid domain clears it. The TOML is fetched
+  from `https://<domain>/.well-known/stellar.toml` only: redirects are
+  followed manually (max 3 hops) and every hop must stay HTTPS on the
+  exact home-domain host — a redirect to plain HTTP, another host, or an
+  opaque browser redirect is rejected and the target is never fetched.
+  One 8s timeout covers all hops and body streaming; the body is capped
+  at 128 KiB while streaming. No credentials, no referrer, no HTTP cache.
+- **Exact match only.** A `[[CURRENCIES]]` entry is applied only when its
+  `code` **and** `issuer` both match the asset exactly. Same-code entries
+  from other issuers are never applied, and duplicate exact entries are
+  ambiguous, so none is applied. Only `code`/`issuer`/`name`/`desc`/
+  `image` and `[DOCUMENTATION]` `ORG_NAME`/`ORG_DBA`/`ORG_DESCRIPTION`
+  string fields are read, via a strict hand-written TOML subset parser
+  (no new dependency; the SDK's `StellarToml.Resolver` cannot enforce
+  the redirect/size/schema policy above). Unknown sections/keys are
+  validated as TOML values and ignored; malformed relevant fields,
+  duplicate keys, or a duplicate `[DOCUMENTATION]` reject the document.
+- **Text.** Plain text only, whitespace-collapsed and length-capped
+  (name/org 80 chars, descriptions 500); fields carrying control,
+  zero-width, or bidi-override characters are dropped. Rendered as React
+  text children, never HTML or markdown, so a `<script>` name displays
+  as literal characters.
+- **Images.** HTTPS only, no credentials, no IP/localhost, default port
+  only, and the image host's registrable domain must equal the home
+  domain's — including common multi-part suffixes (`example.co.uk`) and
+  private suffixes (`alice.github.io` ≠ `bob.github.io`) from a built-in
+  conservative list, not the full Public Suffix List. Anything else
+  drops the image and keeps the text; issuers hosting logos on an
+  unrelated CDN therefore show no logo. Rendered at a fixed 32×32 with
+  `loading="lazy"`, `referrerPolicy="no-referrer"`, and alt text.
+- **Tracking and oversized-image residual.** Fetching the TOML and the
+  logo reveals the viewer's IP address, user-agent, and timing to the
+  issuer's domain (no cookies or referrer are sent). Fixed display size
+  does not cap downloaded bytes: a hostile or careless issuer can serve
+  an arbitrarily large image and the browser will download it. The
+  same-registrable-domain rule bounds _who_ can do this to the domain
+  the issuer already declares, but it does not eliminate it.
+- **Cache and degradation.** Parsed documents are cached in memory per
+  issuer+domain for 1 hour (max 64 entries). Expired entries are only
+  served when a refresh fails, and are labelled stale in the UI; if the
+  issuer account itself cannot be read, the most recent cached document
+  may be served, also labelled stale. No domain, an unresolvable or
+  malformed TOML, a CORS refusal, or any fetch failure degrades to the
+  bare code+issuer row — enrichment is asynchronous, never blocks
+  rendering, and never surfaces an error.

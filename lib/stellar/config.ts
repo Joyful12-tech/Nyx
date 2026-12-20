@@ -1,6 +1,7 @@
 import { Networks } from "@stellar/stellar-sdk";
 
 import { env, type StellarNetwork } from "../env";
+import { parseStreamPayConfig, type StreamPayConfig } from "./streampay";
 
 /**
  * All network-dependent settings for Nyx, in one place.
@@ -13,6 +14,8 @@ export interface NetworkSettings {
   name: StellarNetwork;
   /** Horizon REST endpoint for reads and transaction submission. */
   horizonUrl: string;
+  /** Soroban RPC endpoint for read-only contract simulation. */
+  rpcUrl: string;
   /** Stellar network passphrase, used when building and signing transactions. */
   networkPassphrase: string;
   /** Base URL of the block explorer, for transaction and account links. */
@@ -25,6 +28,7 @@ const NETWORKS: Record<StellarNetwork, NetworkSettings> = {
   testnet: {
     name: "testnet",
     horizonUrl: "https://horizon-testnet.stellar.org",
+    rpcUrl: "https://soroban-testnet.stellar.org",
     networkPassphrase: Networks.TESTNET, // "Test SDF Network ; September 2015"
     explorerBaseUrl: "https://stellar.expert/explorer/testnet",
     friendbotUrl: "https://friendbot.stellar.org",
@@ -35,6 +39,7 @@ const NETWORKS: Record<StellarNetwork, NetworkSettings> = {
     //   Horizon:    https://horizon.stellar.org
     //   Passphrase: "Public Global Stellar Network ; September 2015"
     horizonUrl: "https://horizon.stellar.org",
+    rpcUrl: "https://soroban.stellar.org",
     networkPassphrase: Networks.PUBLIC,
     explorerBaseUrl: "https://stellar.expert/explorer/public",
     friendbotUrl: null, // no faucet on mainnet
@@ -61,3 +66,16 @@ export function friendbotAccountUrl(address: string): string | null {
   url.searchParams.set("addr", address);
   return url.toString();
 }
+/**
+ * StreamPay companion settings (read-only stream viewer). Optional deploy
+ * config: without a contract id the panel explains that it is not
+ * configured instead of guessing one. Testnet-only — see
+ * `lib/stellar/streampay.ts` and the ADR in `docs/architecture.md`.
+ *
+ * Literal member expressions, for the same Next.js inlining reason as
+ * `lib/env.ts`.
+ */
+export const streamPayConfig: StreamPayConfig = parseStreamPayConfig({
+  contractId: process.env.NEXT_PUBLIC_STREAMPAY_CONTRACT_ID,
+  appUrl: process.env.NEXT_PUBLIC_STREAMPAY_APP_URL,
+});
