@@ -1,14 +1,16 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { Button } from "../../components/ui/Button";
 import { Card, CardTitle } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
+import { useSensitiveField } from "../../components/useSensitiveField";
 import { useWallet } from "../../components/WalletProvider";
 import { createWallet, finalizeWallet, isValidSecretKey } from "../../lib/wallet/wallet";
 import { MIN_PASSWORD_LENGTH } from "../../lib/wallet/keystore";
+import { estimatePasswordStrength } from "../../lib/wallet/password-strength";
 import { friendlyErrorMessage } from "../../lib/errors";
 import { recordBackupConfirmed } from "../../lib/wallet/security-log";
 
@@ -45,9 +47,28 @@ export default function CreateWalletPage() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const clearSensitive = useCallback(() => {
+    setPassword("");
+    setConfirmPassword("");
+    setImportValue("");
+    setSecretKey(null);
+    setConfirmedBackup(false);
+    // The backup step requires the secret key to render. Return to a valid
+    // setup screen instead of leaving the user on an empty conditional step.
+    setPublicKey(null);
+    setStage("choice");
+    setMode("create");
+    setError(null);
+    setImportError(null);
+  }, []);
+  useSensitiveField(clearSensitive);
+
   const replacing = walletStatus === "locked" || walletStatus === "unlocked";
 
-  const strength = useMemo(() => passwordStrength(password), [password]);
+  const strength = useMemo(
+    () => estimatePasswordStrength(password, { publicKey }),
+    [password, publicKey]
+  );
   const passwordReady =
     password.length >= MIN_PASSWORD_LENGTH && confirmPassword === password;
 
@@ -235,7 +256,11 @@ export default function CreateWalletPage() {
                 hint={`At least ${MIN_PASSWORD_LENGTH} characters. Nyx cannot reset it — if you forget it, only your secret key backup can restore access, with a new password.`}
                 autoComplete="new-password"
               />
-              <StrengthMeter score={strength.score} label={strength.label} />
+              <StrengthMeter
+                score={strength.score}
+                label={strength.label}
+                suggestions={strength.suggestions}
+              />
             </div>
             <Input
               label="Confirm password"
@@ -314,33 +339,41 @@ function ReadOnlyField({
   );
 }
 
-/** UI-only heuristic; the enforced rule is the minimum length. */
-function passwordStrength(password: string): { score: number; label: string } {
-  if (password.length === 0) return { score: 0, label: "" };
-  let score = 1;
-  if (password.length >= 16) score += 1;
-  if (/[a-z]/.test(password) && /[A-Z]/.test(password)) score += 1;
-  if (/\d/.test(password)) score += 1;
-  if (/[^A-Za-z0-9]/.test(password)) score += 1;
-  const label = score <= 2 ? "Weak" : score <= 3 ? "Fair" : "Strong";
-  return { score, label };
-}
-
-function StrengthMeter({ score, label }: { score: number; label: string }) {
-  if (score === 0) return null;
+function StrengthMeter({
+  score,
+  label,
+  suggestions,
+}: {
+  score: number;
+  label: string;
+  suggestions: string[];
+}) {
   const tone =
     label === "Weak" ? "bg-danger" : label === "Fair" ? "bg-blush-500" : "bg-success";
   return (
-    <div className="mt-2 flex items-center gap-2">
-      <div className="flex h-1.5 flex-1 gap-1">
-        {[1, 2, 3, 4, 5].map((step) => (
-          <div
-            key={step}
-            className={`flex-1 rounded-full ${step <= score ? tone : "bg-blush-200"}`}
-          />
-        ))}
-      </div>
-      <span className="text-xs text-dim">{label}</span>
+    <div aria-live="polite" className={score === 0 ? "sr-only" : "mt-2"}>
+      {score > 0 && (
+        <>
+          <div className="flex items-center gap-2">
+            <div className="flex h-1.5 flex-1 gap-1" aria-hidden="true">
+              {[1, 2, 3, 4, 5].map((step) => (
+                <div
+                  key={step}
+                  className={`flex-1 rounded-full ${step <= score ? tone : "bg-blush-200"}`}
+                />
+              ))}
+            </div>
+            <span className="text-xs font-medium text-dim">Strength: {label}</span>
+          </div>
+          {suggestions.length > 0 && (
+            <ul className="mt-1.5 list-disc space-y-0.5 pl-4 text-xs text-dim">
+              {suggestions.map((tip) => (
+                <li key={tip}>{tip}</li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
     </div>
   );
 }
