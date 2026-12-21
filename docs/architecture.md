@@ -5,6 +5,10 @@ Stellar logic. Everything that understands Stellar lives in `lib/stellar/`
 and is unit-testable without a browser; everything that understands pixels
 lives in `app/` and `components/` and holds no business logic.
 
+Significant decisions are recorded as ADRs. The full list, with status, is
+in [docs/adr/README.md](adr/README.md); new ones start from the
+[template](adr/template.md).
+
 ## Layers
 
 ```
@@ -27,8 +31,12 @@ lives in `app/` and `components/` and holds no business logic.
 │   config.ts     network/env selection              │
 │   client.ts     Horizon server + request policy    │
 │   account.ts    load account, balances, reserves   │
+│   reserves.ts   exact minimum-balance math (#52)   │
+│   lifecycle.ts  account states + error copy (#35)  │
 │   payments.ts   send-tx building, history paging   │
 │   trustlines.ts changeTrust building               │
+│   streampay.ts  read-only StreamPay stream viewer  │
+│   federation.ts SEP-0002 name*domain resolution    │
 │   validation.ts input checks, exact decimals       │
 ├────────────────────────────────────────────────────┤
 │ lib/env.ts      startup schema validation          │
@@ -44,7 +52,11 @@ lives in `app/` and `components/` and holds no business logic.
    follows the 5-minute auto-lock live. The `AccountResponse` is loaded via
    `account.ts` → `client.ts` → Horizon.
 2. `SendForm` collects input and calls `validation.ts` for immediate
-   feedback. It never builds XDR itself.
+   feedback. It never builds XDR itself. A `name*domain` destination is
+   resolved by `federation.ts` (debounced, UI-free): the form shows an
+   anti-spoof confirmation panel with the full resolved account and domain,
+   locks any federation-required memo, and re-resolves on entering review,
+   blocking submission if the answer changed since confirmation.
 3. On "Review", `payments.fetchBaseFee()` + `estimateFeeXlm()` produce the
    fee estimate shown to the user.
 4. On "Confirm", `payments.buildSendTransaction()` re-validates everything
@@ -101,3 +113,294 @@ covered. `keystore.ts` tests assert round-trip, wrong-password and
 tamper rejection, and absence of plaintext in the blob; `session.ts` tests
 cover lock/clear semantics and the inactivity timer with fake timers.
 Manual testnet steps live in `docs/testing-checklist.md`.
+
+## ADR — StreamPay companion is read-only; claiming is maintainer work
+
+_Listed in the [ADR index](adr/README.md). This record predates the ADR
+process and stays inline here._
+
+- **Status:** accepted (Wave 12, issue #40)
+- **Date:** 2026-12-16
+
+### Context
+
+Nyx and StreamPay are companion projects: a user who receives streamed
+payments should be able to inspect a stream and know whether anything is
+claimable from their Nyx account, without Nyx becoming a second signing
+surface prematurely. A claim is a Soroban contract invocation
+(`withdraw` / `withdraw_max` on the streaming-payments contract), which is
+a different risk class from the classic payments Nyx signs today: auth
+entries, simulation-derived footprints and resource fees, and contract
+state that can move between the read and the submission.
+
+### Decision
+
+Ship a **read-only** companion panel at `/streams` (a dedicated route, not
+a receive-page section: stream lookup has its own input, error states, and
+readiness checklist, and it must never sit next to the receive QR where it
+could be mistaken for a signing surface). The panel:
+
+- reads one stream by id through `lib/stellar/streampay.ts`, a UI-free
+  module with an injectable transport; the production transport is
+  read-only Soroban RPC simulation of the contract's `get_stream` view
+  function plus token metadata, and tests run offline against fixtures;
+- computes accrued/claimable in `bigint` stroops with the contract's own
+  accrual formula, stated as-of a ledger time — never the browser clock,
+  never ticking;
+- presents recipient / trustline / claimable blockers as a checklist, with
+  the asset issuer always shown in full;
+- deep-links out to StreamPay for claiming, and labels itself read-only.
+  No button implies a claim was submitted.
+
+Configuration is deploy-time and testnet-only:
+`NEXT_PUBLIC_STREAMPAY_CONTRACT_ID` selects the contract to read (unset =
+panel explains it is not configured; Nyx never guesses a contract id) and
+`NEXT_PUBLIC_STREAMPAY_APP_URL` enables the claim deep-link. On mainnet the
+panel stays disabled until maintainers decide otherwise.
+
+### How a maintainer would build claiming (not built here)
+
+Claim construction, signing, and submission are **explicitly assigned to
+maintainers**; contributors must not implement them without a maintainer
+decision superseding this ADR. The intended shape, when that day comes:
+
+1. **Builder (pure, `lib/stellar/`)**: a `buildClaimTransaction()` beside
+   the viewer logic that takes the stream id, an amount (or max), the
+   recipient account + sequence, and the configured contract id, and
+   returns an unsigned transaction invoking `withdraw(stream_id, amount)`
+   or `withdraw_max(stream_id)`. It re-validates recipient, trustline, and
+   claimable at build time — the readiness checklist is advisory, never
+   the enforcement point.
+2. **Simulation**: simulate the invocation against Soroban RPC to obtain
+   the footprint, auth entries, and resource fee, then assemble the final
+   transaction with those. Simulation-for-submission is part of the claim
+   path and is maintainer-only; the read-only viewer's view-function
+   simulation must not be repurposed into it silently.
+3. **Auth entries**: the recipient's authorization is required by the
+   contract; auth entries produced by simulation are signed with the same
+   in-memory key path as transaction signing. No other party's auth may
+   be requested or stored.
+4. **Signing boundary**: unchanged from ADR 0001 — key material stays in
+   `lib/wallet/`, the UI never builds XDR, and `session.signTransactionXdr`
+   re-parses against the configured network passphrase and refuses while
+   locked. `lib/stellar/payments.ts` and session/signing code are not to
+   be modified by claim work without maintainer review.
+5. **Submission**: through the existing submit path, with failures mapped
+   to plain language (see failure modes), and the dashboard refreshed
+   afterwards under the usual polling rule.
+
+### Failure modes the claim path must handle
+
+- **State moved between read and submit**: the stream was paused,
+  cancelled, topped up, or partly claimed after the panel read it. The
+  claimable figure is a snapshot; the contract is the arbiter, and a
+  rejected or reduced claim must be explained, not retried blindly.
+- **Missing trustline**: the recipient cannot receive the asset; block at
+  readiness and again at build time, linking to `/trustlines`.
+- **Same-code, different-issuer asset**: a trustline for another issuer's
+  asset of the same code never satisfies the check; issuers are compared
+  and displayed in full.
+- **Simulation/auth failure**: footprint or auth-entry errors surface as
+  recoverable, plain-language states — never raw XDR or RPC payloads
+  (everything goes through `lib/errors.ts`).
+- **Clock skew**: claimable is stated as-of ledger time; a browser clock
+  ahead of the ledger must not inflate the figure the user acts on. If the
+  latest-ledger lookup fails, the lookup errors out — browser time is
+  never substituted and labelled as ledger time.
+- **Paused streams**: the current contract exposes no public getter for
+  the pause freeze point, so the viewer reports pause state as unknown
+  (distinct from known not-paused), warns beside the claimable figure
+  that it may read high if the stream is paused, and labels the phase
+  "Active (pause state unknown)". If the contract exposes the freeze
+  point, the transport should populate it and the warning disappears.
+
+### Consequences
+
+Nyx gains stream visibility with zero new signing surface. The cost is a
+deep-link hop to claim, and a viewer whose paused-stream accrual is only
+as exact as the contract's public getters allow. Both are preferable to a
+half-reviewed claim path in a self-custody wallet.
+
+## Read-only market data: orderbook (#48) and swap quotes (#49)
+
+- `lib/stellar/orderbook.ts` fetches Horizon's aggregated orderbook for a
+  held/trusted pair. Prices remain exact rationals (`price_r`), amounts
+  BigInt stroops; spread and spread-%-of-mid are rational math, rendered
+  rounded half-up at 7 decimals. Level cap: 200 requested, 50 rendered
+  per side, truncation counted and labelled. Empty and one-sided books
+  are explicit states. The `/market` UI polls visibility-aware (paused
+  hidden/locked), labels freshness/staleness, shows full issuers, keeps
+  the pair in the URL, and carries indicative-only copy (testnet wash /
+  self-trade levels are not trustworthy liquidity). No offers are placed
+  or cancelled.
+- `lib/stellar/paths.ts` quotes via Horizon strict-send/strict-receive
+  path-finding. Effective rate is an exact rational; quotes expire after
+  15s and requote; input changes invalidate stale quotes visibly; rapid
+  changes can never display a quote for stale inputs (request token).
+  No-path, untrusted-intermediate-only, and destination-without-trustline
+  are distinct states; unaffordable strict-receive quotes still show,
+  marked. Liquidity-pool-share hops are excluded and counted (they are
+  not code+issuer assets a Nyx user can trust); muxed accounts do not
+  appear as path assets. There is no execution button.
+
+## ADR — Path-payment signing is maintainer work; quotes ship read-only
+
+- **Status:** proposed (Wave 12, issue #49)
+- **Date:** 2026-12-18
+
+### Context
+
+Converting between assets is the most requested wallet capability after
+payments, but constructing/signing path payments touches the same risk
+class as other transaction builders, which are maintainer-reviewed.
+Issue #49 ships the read-only half (trustworthy quotes) plus this design
+for the signing half, so a maintainer can implement it without
+re-deriving semantics.
+
+### Decision
+
+Ship quotes only (`/swap`, `lib/stellar/paths.ts`). Slippage and
+deadline are presented as design parameters with plain-language
+explanation. No button implies execution. Building, signing, and
+submitting path payments, offer management, and changes to
+`lib/stellar/payments.ts` / `trustlines.ts` builder internals remain
+maintainer-only.
+
+### How a maintainer would build it (not built here)
+
+1. **Quote**: obtain a fresh quote from `fetchPathQuotes` (strict-send or
+   strict-receive). A quote older than its 15s expiry must be requoted,
+   never executed against.
+2. **Bounds from quote + slippage** (exact stroop math, already in
+   `paths.ts` and fixture-tested): strict-send sets
+   `destination-min = floor(quoted destination × (10000 − bps) / 10000)`
+   (`destinationMinStroops`); strict-receive sets
+   `source-max = ceil(quoted source × (10000 + bps) / 10000)`
+   (`sourceMaxStroops`). Rounding always tightens the bound.
+3. **Trustline prerequisites**: destination asset trustline must exist
+   (checked at quote time and again at build time; same code, different
+   issuer never satisfies it). Intermediate hop assets need no trustline
+   for the _user_ (the path payment operation handles hops), but
+   untrusted/illiquid hops must be warned about, per the quote states.
+4. **Construction**: `pathPaymentStrictSend` / `pathPaymentStrictReceive`
+   with the quoted path (code+issuer per hop), source/destination
+   amounts, and the bound from step 2; memo rules as in the send flow.
+   Re-validate amount vs available (reserves-aware, #52), destination,
+   and trustline at build time — the quote UI is advisory.
+5. **Deadline**: bound the transaction with time bounds derived from the
+   quote expiry (a maintainer-chosen window, e.g. quote expiry + 60s),
+   so a stale quote cannot execute late at a moved price.
+6. **Signing boundary**: unchanged — key material stays in
+   `lib/wallet/`, `session.signTransactionXdr` re-parses against the
+   network passphrase and refuses while locked.
+7. **Submission**: existing submit path, failures mapped to plain
+   language; never auto-retry a signed path payment (double-spend risk
+   class, same as payments).
+
+### Failure modes
+
+- **Price moved beyond slippage**: network rejects
+  (`op_under_dest_min` / `op_over_source_max` class) — explain that the
+  quote expired/moved and offer a requote; never silently widen bounds.
+- **No path at execution**: liquidity vanished between quote and submit;
+  requote, do not fall back to a different route silently.
+- **Missing destination trustline**: block at build time, link to
+  `/trustlines`.
+- **Insufficient available source** (reserves/liabilities changed):
+  re-check with #52 available math at build time.
+- **Illiquid/untrusted hops**: warn before signing; the effective rate
+  is only as good as the thinnest hop.
+
+### Consequences
+
+Users get trustworthy, expiring quotes and an honest explanation of
+slippage today; the signing surface does not grow until a maintainer
+implements the steps above.
+
+## Balance breakdown and minimum-balance math (#52)
+
+`lib/stellar/reserves.ts` is the single source of truth:
+
+```
+minimum balance = (2 + subentries − sponsored + sponsoring) × base reserve
+available XLM   = total − minimum balance − selling liabilities
+available asset = balance − selling liabilities
+```
+
+- Subentries are Horizon's authoritative `subentry_count` (trustlines
+  including pool-share trustlines, offers, extra signers, data entries);
+  composition is derived best-effort for display, offers as the
+  remainder. Claimable balances are not claimant subentries.
+- Buying liabilities never reduce available (they are amounts set to be
+  _received_); subtracting them would double-count.
+- Base reserve and base fee are read from the latest Horizon ledger
+  (`base_reserve_in_stroops`); on failure the breakdown uses 0.5 XLM and
+  is labelled **estimated** everywhere it renders — never silent.
+- Reconciliation holds to the stroop before clamping:
+  `availableRaw + minimum balance + selling liabilities = total`.
+  Negative available clamps to zero with an explicit shortfall.
+- Sponsorship (`num_sponsoring` / `num_sponsored`) is included in the
+  formula and shown in the breakdown when present.
+- Protocol sources: Stellar documentation, "Minimum Balance" and
+  "Liabilities" (developers.stellar.org); Horizon account/ledger
+  resources for `subentry_count`, `num_sponsoring`, `num_sponsored`,
+  `selling_liabilities`, `buying_liabilities`, and
+  `base_reserve_in_stroops`.
+
+## Account lifecycle states and Horizon error mapping (#35)
+
+`lib/stellar/lifecycle.ts` is the pure model; components render it and
+hold no lifecycle logic of their own. `deriveAccountLifecycle()` takes
+the account/reserve data already loaded by `WalletProvider` (balances,
+`ReserveInfo`/breakdown, `notFunded`) and returns one state with
+headline, description, next action, and exact stroop-derived figures:
+
+- **unfunded** — Horizon has no record and the account was never seen
+  funded. Dashboard and Receive explain the starting minimum
+  (2 × base reserve), that the address/QR are public and safe to share,
+  that the first payment must be account-creating XLM (an issued asset
+  cannot arrive first), and offer Friendbot on testnet only. A
+  just-funded account that Horizon has not caught up with looks
+  identical, so the copy says to refresh before funding again.
+- **funded-below-reserve** — XLM total under the minimum balance;
+  shortfall is exact, nothing is sendable, top-up or sub-entry removal
+  is the action.
+- **trustline-blocked** — intent-scoped: adding a trustline without a
+  spare base reserve of available XLM (or one already trusted), or
+  removing one with a non-zero balance / open-offer liabilities.
+  Merely being unable to afford another trustline does not make a
+  healthy account "blocked" — that is `canAddTrustline: false` with an
+  exact shortfall on a `funded-ok` account.
+- **merged-closed** — the account was observed funded in this unlocked
+  view and Horizon now reports it missing (the dashboard coordinates
+  `previouslyFunded` across Balance/History; Receive/Trustlines track
+  their own view; all reset on lock). A 404 cannot prove a merge —
+  Horizon lag and the wrong network are indistinguishable — so copy
+  states the ambiguity, tells the user to refresh first, and warns
+  that funding the address again creates a fresh account without the
+  old trustlines. History rows already loaded from Horizon stay
+  visible, labelled stale; no rows are ever fabricated, and an
+  unfunded account triggers no history fetch at all.
+- **funded-ok** — meets its minimum balance, including
+  exactly-at-reserve (available 0, explicitly not an error).
+
+Reserve copy is never hard-coded in components: figures come from the
+`reserves.ts` breakdown, or from the labelled estimated fallback
+(`ESTIMATED_BASE_RESERVE_STROOPS`) when no breakdown exists yet
+(unfunded) — always rendered with "(estimated)". Estimated figures
+warn in the trustline flow but do not hard-disable submission; the
+network is the arbiter if the estimate is stale.
+
+`describeLifecycleError()` is the display mapping for Horizon
+failures: it extracts only `result_codes` (never the payload, which
+can carry signed XDR), explains transaction/operation codes in
+actionable plain language with live reserve figures (destination
+unfunded, insufficient reserve for a trustline, removal blocked,
+merge blockers, already-exists, …), and only then appends the code as
+a support reference — raw codes are never shown unexplained, including
+unknown future codes. Known plain messages from existing builders are
+rewritten with current reserve figures so stale hard-coded amounts
+never reach the screen. Non-lifecycle errors return `null` and callers
+fall back to `friendlyErrorMessage()` (`lib/errors.ts`). Send,
+Trustlines, and History surfaces all route through this mapping;
+submission/retry behaviour itself is unchanged.
