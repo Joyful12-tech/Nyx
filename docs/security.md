@@ -68,8 +68,11 @@ signed.
 **3. Stolen stored blob.** The localStorage blob is AES-GCM-encrypted with a
 PBKDF2-hardened password; offline cracking requires 600,000 SHA-256
 derivations per guess. Weak passwords remain the practical risk — the UI
-requires ≥12 characters and shows a strength meter. A leaked blob plus a
-weak password is equivalent to a leaked key.
+requires ≥12 characters (`MIN_PASSWORD_LENGTH`) and runs a local, UI-free
+strength estimator (`lib/wallet/password-strength.ts`) that penalizes common
+passwords, repetitions, sequences, keyboard walks, and public-key substrings
+with actionable feedback. No password leaves the browser or is logged or
+persisted. A leaked blob plus a weak password is equivalent to a leaked key.
 
 **4. Live-session abuse.** While unlocked, any script running in the page or
 anyone at the screen can sign. Mitigations: the short inactivity lock,
@@ -182,7 +185,10 @@ secret-shaped strings (secret keys, signed XDR, password-like fields) via
 and transaction hashes stay readable for support. No key material ever
 exists in logs by design: `lib/wallet/` never logs secrets, and screens
 scrub the plaintext key and password from component state as soon as
-encryption completes.
+encryption completes. Sensitive form fields (passwords, secret-key inputs,
+and one-time secret displays) also register with `useSensitiveField`
+(`components/useSensitiveField.ts`) so they are cleared on `visibilitychange`
+(hidden), `pagehide`, and wallet lock.
 
 ## Security event log (issue #25)
 
